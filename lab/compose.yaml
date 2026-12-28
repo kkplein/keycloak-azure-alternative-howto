@@ -1,0 +1,98 @@
+# Keycloak "Azure alternative" lab: Keycloak + Samba AD + an OIDC and a SAML test application.
+# TEST ONLY: Keycloak runs in dev mode over plain http. See docs/09-production.md for a real setup.
+#
+#   ./init-env.sh            # once: writes .env with random secrets
+#   docker compose up -d     # then run the scripts in scripts/ (see docs/02-lab.md)
+#
+# All URLs use LAB_HOST (the IP or name of the Docker host as your browser reaches it).
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: start-dev
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+      KC_HOSTNAME: http://${LAB_HOST}:${KC_PORT}
+      KC_HEALTH_ENABLED: "true"
+      # Trust the AD domain controller's CA for LDAPS (copied out of the DC, see docs/02-lab.md step 4)
+      KC_TRUSTSTORE_PATHS: /opt/keycloak/certs/ad-ca.pem
+      # X-Forwarded-* headers are only honoured from this address (your reverse proxy).
+      # Needed for the "trusted network" Conditional Access sample (CA2).
+      KC_PROXY_HEADERS: xforwarded
+      KC_PROXY_TRUSTED_ADDRESSES: ${TRUSTED_PROXY}
+    ports: ["${KC_PORT}:8080"]
+    volumes:
+      - kc-data:/opt/keycloak/data
+      - ./certs/ad-ca.pem:/opt/keycloak/certs/ad-ca.pem:ro
+    depends_on: [samba-dc]
+    restart: unless-stopped
+
+  samba-dc:
+    # Samba AD DC standing in for the on-prem Active Directory.
+    # Domain AD.EXAMPLE.ORG, UPN suffix example.org. Not published: only Keycloak talks to it.
+    # Samba needs a privileged container (extended attributes / ACLs on the sysvol).
+    image: diegogslomp/samba-ad-dc:4.25.4
+    privileged: true
+    hostname: dc1
+    environment:
+      REALM: AD.EXAMPLE.ORG
+      DOMAIN: EXAMPLE
+      ADMIN_PASS: ${SAMBA_ADMIN_PASS}
+      DNS_FORWARDER: ${DNS_FORWARDER}
+      BIND_NETWORK_INTERFACES: "false"
+    volumes:
+      - dc1_etc:/usr/local/samba/etc
+      - dc1_private:/usr/local/samba/private
+      - dc1_var:/usr/local/samba/var
+    networks:
+      default:
+        aliases: [dc1.ad.example.org]
+    restart: unless-stopped
+
+  oidc-app:
+    # OIDC "web application": oauth2-proxy is the confidential client (auth code + PKCE),
+    # whoami behind it echoes the request, including "Authorization: Bearer <ID token>".
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+    command:
+      - --provider=keycloak-oidc
+      - --client-id=oidc-test-app
+      - --oidc-issuer-url=http://${LAB_HOST}:${KC_PORT}/realms/azure-migration-test
+      - --redirect-url=http://${LAB_HOST}:${OIDC_APP_PORT}/oauth2/callback
+      - --upstream=http://whoami:80
+      - --http-address=0.0.0.0:4180
+      - --email-domain=*
+      - --cookie-secure=false          # lab runs over http
+      - --code-challenge-method=S256
+      - --pass-authorization-header=true
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --scope=openid profile email
+    environment:
+      OAUTH2_PROXY_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_COOKIE_SECRET}
+    ports: ["${OIDC_APP_PORT}:4180"]
+    restart: unless-stopped
+    profiles: [apps]
+
+  whoami:
+    image: traefik/whoami:v1.12.0
+    restart: unless-stopped
+    profiles: [apps]
+
+  saml-app:
+    # SAML 2.0 service provider that shows the attributes it received.
+    image: ghcr.io/beryju/saml-test-sp:1.4
+    environment:
+      SP_ROOT_URL: http://${LAB_HOST}:${SAML_APP_PORT}
+      SP_ENTITY_ID: saml-test-sp
+      SP_METADATA_URL: http://${LAB_HOST}:${KC_PORT}/realms/azure-migration-test/protocol/saml/descriptor
+    ports: ["${SAML_APP_PORT}:9009"]
+    restart: unless-stopped
+    profiles: [apps]
+
+volumes:
+  kc-data:
+  dc1_etc:
+  dc1_private:
+  dc1_var:
